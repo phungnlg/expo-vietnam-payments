@@ -15,7 +15,10 @@ export const createMomoOrder = async (amount: number, orderInfo = 'POC'): Promis
 export const openMomo = async (resp: MomoCreateResp): Promise<boolean> => {
   const url = resp.deeplink ?? resp.payUrl;
   if (!url) return false;
-  const can = await Linking.canOpenURL(url);
-  await Linking.openURL(url);
-  return can;
+  try {
+    await Linking.openURL(url);
+    return true;
+  } catch {
+    return false;
+  }
 };

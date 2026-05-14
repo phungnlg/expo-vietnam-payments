@@ -69,6 +69,19 @@ momoRouter.post('/create', async (req, res) => {
   const order: Order = { id: orderId, amount, method: 'momo', status: 'PENDING', createdAt: Date.now() };
   orders.set(orderId, order);
 
+  if (process.env.MOCK === '1') {
+    setTimeout(() => {
+      const o = orders.get(orderId);
+      if (o) o.status = 'PAID';
+    }, 5000);
+    return res.json({
+      orderId,
+      payUrl: `https://test-payment.momo.vn/pay/store/${orderId}`,
+      deeplink: `momo://app?action=payWithApp&orderId=${orderId}`,
+      raw: { mock: true, signature },
+    });
+  }
+
   try {
     const r = await axios.post(ENDPOINT, body, { timeout: 10000 });
     res.json({ orderId, payUrl: r.data?.payUrl, deeplink: r.data?.deeplink, raw: r.data });

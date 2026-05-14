@@ -13,7 +13,10 @@ export const createZaloPayOrder = async (amount: number, description = 'POC'): P
 
 export const openZaloPay = async (resp: ZaloPayCreateResp): Promise<boolean> => {
   if (!resp.orderUrl) return false;
-  const can = await Linking.canOpenURL(resp.orderUrl);
-  await Linking.openURL(resp.orderUrl);
-  return can;
+  try {
+    await Linking.openURL(resp.orderUrl);
+    return true;
+  } catch {
+    return false;
+  }
 };

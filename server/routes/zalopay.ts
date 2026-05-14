@@ -49,6 +49,18 @@ zalopayRouter.post('/create', async (req, res) => {
   const order: Order = { id: apptransid, amount, method: 'zalopay', status: 'PENDING', createdAt: Date.now() };
   orders.set(apptransid, order);
 
+  if (process.env.MOCK === '1') {
+    setTimeout(() => {
+      const o = orders.get(apptransid);
+      if (o) o.status = 'PAID';
+    }, 5000);
+    return res.json({
+      orderId: apptransid,
+      orderUrl: `https://sb-openapi.zalopay.vn/v2/orders/${apptransid}`,
+      raw: { mock: true, mac },
+    });
+  }
+
   try {
     const r = await axios.post(ENDPOINT, body, { timeout: 10000 });
     res.json({ orderId: apptransid, orderUrl: r.data?.order_url, zptranstoken: r.data?.zp_trans_token, raw: r.data });

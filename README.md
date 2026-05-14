@@ -8,6 +8,20 @@ Expo / React Native POC integrating 3 Vietnamese payment rails:
 
 Stack: Expo SDK 54, TypeScript, Expo Router, Zustand, react-native-qrcode-svg, axios. Backend: Node.js + Express, in-memory order store, sandbox creds.
 
+## Screenshots
+
+Captured on Android emulator (Pixel, API 36.2) with `MOCK=1` backend.
+
+| Home | VietQR (Vietcombank) | VietQR (MB) |
+|---|---|---|
+| ![home](screenshots/01_home.png) | ![vcb](screenshots/02_vietqr.png) | ![mb](screenshots/03_vietqr_mb.png) |
+
+| MoMo selected | MoMo PENDING | MoMo PAID | ZaloPay PAID |
+|---|---|---|---|
+| ![momo-home](screenshots/04_home_momo.png) | ![momo-pending](screenshots/05_momo_pending.png) | ![momo-paid](screenshots/06_momo_paid.png) | ![zalopay-paid](screenshots/07_zalopay_paid.png) |
+
+PENDING flips to PAID after backend mock IPN fires (5s) - simulates real MoMo/ZaloPay sandbox callback flow.
+
 ## Architecture
 
 ```
