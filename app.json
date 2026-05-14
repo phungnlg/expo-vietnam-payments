@@ -1,0 +1,32 @@
+{
+  "expo": {
+    "name": "VN Payments POC",
+    "slug": "expo-vietnam-payments",
+    "version": "0.1.0",
+    "orientation": "portrait",
+    "scheme": "vnpay",
+    "userInterfaceStyle": "automatic",
+    "newArchEnabled": true,
+    "ios": {
+      "supportsTablet": false,
+      "bundleIdentifier": "com.phungnlg.expovietnampayments",
+      "infoPlist": {
+        "LSApplicationQueriesSchemes": ["momo", "zalopay"]
+      }
+    },
+    "android": {
+      "package": "com.phungnlg.expovietnampayments",
+      "intentFilters": [
+        {
+          "action": "VIEW",
+          "data": [{"scheme": "vnpay"}],
+          "category": ["BROWSABLE", "DEFAULT"]
+        }
+      ]
+    },
+    "plugins": ["expo-router"],
+    "experiments": {
+      "typedRoutes": true
+    }
+  }
+}

@@ -1,0 +1,19 @@
+import { Linking } from 'react-native';
+import { api } from '../api/client';
+
+export type ZaloPayCreateResp = {
+  orderId: string;
+  orderUrl?: string;
+};
+
+export const createZaloPayOrder = async (amount: number, description = 'POC'): Promise<ZaloPayCreateResp> => {
+  const r = await api.post<ZaloPayCreateResp>('/zalopay/create', { amount, description });
+  return r.data;
+};
+
+export const openZaloPay = async (resp: ZaloPayCreateResp): Promise<boolean> => {
+  if (!resp.orderUrl) return false;
+  const can = await Linking.canOpenURL(resp.orderUrl);
+  await Linking.openURL(resp.orderUrl);
+  return can;
+};

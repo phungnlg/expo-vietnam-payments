@@ -1,0 +1,139 @@
+# expo-vietnam-payments
+
+Expo / React Native POC integrating 3 Vietnamese payment rails:
+
+- **VietQR** (NAPAS 247 bank QR transfer, no SDK, EMVCo TLV + CRC16-CCITT)
+- **MoMo** (e-wallet, server HMAC SHA256 sign, app deeplink)
+- **ZaloPay** (e-wallet, server MAC SHA256 sign, app deeplink)
+
+Stack: Expo SDK 54, TypeScript, Expo Router, Zustand, react-native-qrcode-svg, axios. Backend: Node.js + Express, in-memory order store, sandbox creds.
+
+## Architecture
+
+```
+┌──────────────┐         ┌─────────────────────┐         ┌────────────┐
+│  Expo App    │────────▶│  Express Backend    │────────▶│  MoMo /    │
+│  (RN, TS)    │ /create │  (sign, IPN verify) │  HTTPS  │  ZaloPay   │
+│              │◀────────│                     │◀────────│  Sandbox   │
+└──────┬───────┘  poll   └─────────┬───────────┘   IPN   └────────────┘
+       │ deeplink                  │                          
+       ▼                           ▼                          
+   MoMo / ZaloPay app        in-memory orders                 
+```
+
+VietQR runs purely client-side (no backend hop): build EMVCo string, render with `react-native-qrcode-svg`, user scans with any NAPAS 247 bank app.
+
+## Project layout
+
+```
+app/                    Expo Router screens
+  _layout.tsx           stack
+  index.tsx             amount + method picker
+  vietqr.tsx            QR render + bank selector
+  pay/[method].tsx      momo/zalopay create + deeplink
+  result.tsx            poll /orders/:id
+src/
+  state/orderStore.ts   Zustand store
+  api/client.ts         axios wrap
+  payments/
+    vietqr.ts           EMVCo TLV + CRC16-CCITT
+    momo.ts             createOrder + Linking.openURL
+    zalopay.ts          createOrder + Linking.openURL
+server/
+  index.ts              express bootstrap
+  routes/
+    momo.ts             /create, /ipn (HMAC SHA256)
+    zalopay.ts          /create, /callback (MAC SHA256)
+    orders.ts           in-memory store + GET /orders/:id
+  utils/sign.ts         HMAC + raw string helpers
+```
+
+## Sandbox setup
+
+### Backend
+
+```bash
+npm install
+npm run server      # listens on :3000
+```
+
+Required env (defaults to public sandbox creds):
+
+```
+PORT=3000
+PUBLIC_URL=https://<your-ngrok>.ngrok-free.app
+APP_SCHEME=vnpay://
+MOMO_PARTNER_CODE=MOMOBKUN20180529
+MOMO_ACCESS_KEY=klm05TvNBzhg7h7j
+MOMO_SECRET_KEY=at67qH6mk8w5Y1nAyMoYKMWACiEi2bsa
+ZALOPAY_APP_ID=2553
+ZALOPAY_KEY1=PcY4iZIKFCIdgZvA6ueMcMHHUbRLYjPL
+ZALOPAY_KEY2=kLtgPl8HHhfvMuDHPwKfgfsY4Ydm9eIz
+```
+
+IPN/callback need a public URL. Use ngrok:
+
+```bash
+ngrok http 3000
+# copy https URL into PUBLIC_URL, restart server
+```
+
+### App
+
+```bash
+EXPO_PUBLIC_API_BASE=http://<your-ngrok>.ngrok-free.app npm run ios
+EXPO_PUBLIC_API_BASE=http://<your-ngrok>.ngrok-free.app npm run android
+```
+
+Real device required for MoMo/ZaloPay deeplink. Simulator can hit web payUrl only.
+
+## Test wallets
+
+| Provider | Credential | Source |
+|---|---|---|
+| MoMo sandbox | install MoMo TEST app, top-up via dev console | https://developers.momo.vn |
+| ZaloPay sandbox | install ZaloPay sandbox APK / use sandbox account | https://docs.zalopay.vn |
+| VietQR | any Vietcombank / MB Bank / etc. real bank app (read-only scan) | https://vietqr.net |
+
+## Key technical notes
+
+### VietQR (NAPAS 247)
+
+- EMVCo TLV: `id(2) len(2) value(len)` recursive
+- Merchant Account Information (id `38`):
+  - `00` = `A000000727` (NAPAS GUID)
+  - `01` = nested: `00`=BIN, `01`=account number
+  - `02` = `QRIBFTTA` (transfer to account)
+- Currency `53` = `704` (VND)
+- CRC16-CCITT-FALSE (poly `0x1021`, init `0xFFFF`, no reflect, no xorout) over entire payload through `6304`
+
+### MoMo signature
+
+```
+raw = "accessKey={k}&amount={a}&extraData={e}&ipnUrl={i}&orderId={o}&orderInfo={oi}&partnerCode={p}&redirectUrl={r}&requestId={rq}&requestType=captureWallet"
+signature = HMAC_SHA256(secretKey, raw).hex
+```
+
+IPN signature: same scheme, different field order (see `server/routes/momo.ts`). Verify before flipping order to PAID.
+
+### ZaloPay MAC
+
+```
+raw = "{appid}|{apptransid}|{appuser}|{amount}|{apptime}|{embeddata}|{item}"
+mac = HMAC_SHA256(key1, raw).hex
+```
+
+Callback verifies with `key2` over the `data` field.
+
+## Production checklist (out of scope for POC)
+
+- [ ] Real merchant onboarding (MoMo Business, ZaloPay Merchant)
+- [ ] Replace in-memory orders with Postgres + idempotency keys
+- [ ] IPN/callback signature verify + replay protection (timestamp + nonce)
+- [ ] Refund + query transaction status APIs
+- [ ] Universal Links / App Links for return flow
+- [ ] PCI-DSS / VN cybersecurity compliance review
+
+## License
+
+MIT
