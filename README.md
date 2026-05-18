@@ -337,6 +337,183 @@ Callback verifies with `key2` over the `data` field.
 
 13 cases cover: TTL stamping, lazy expiry on GET, PAID/USER_CANCEL surviving expiry, settle idempotency, VietQR webhook happy + mismatch + late path, invalid amount, unknown-order cancel, bulk sweep on GET /orders.
 
+## Security & data encryption
+
+POC ships sandbox-only with minimal hardening. This section documents the controls already in place plus the additional layers needed for production. The full threat model is enforced top-down: transport → auth → crypto → data at rest → defense in depth → detection.
+
+### What the POC already enforces
+
+| Control | Implementation |
+|---|---|
+| HMAC SHA256 sign + verify | `server/utils/sign.ts` (MoMo IPN, ZaloPay callback) |
+| Reject bad signature | `momo.ts` returns 400, no state change |
+| Idempotent state transitions | `settle()` no-ops on terminal status - replay safe |
+| Amount-match guard | MoMo IPN + VietQR webhook reject partial-pay flips |
+| Input validation | `/vietqr/create` rejects non-finite or non-positive amount |
+| Axios timeout 10s | Bounds gateway hang |
+| Order TTL 60s | Lazy expiry caps PENDING window |
+| Separate keys per direction | ZaloPay: `key1` outbound, `key2` inbound |
+
+### Transport (data in flight)
+
+- TLS 1.3 terminated at nginx / Cloudflare / ALB; HSTS preload; no SHA1 / RC4 / 3DES
+- Certificate pinning on mobile (`react-native-ssl-pinning`) to defeat MITM on rooted devices
+- Pin third-party gateway hostnames (`payment.momo.vn`, `openapi.zalopay.vn`)
+- IP allowlist for inbound IPN / webhook traffic (MoMo + ZaloPay publish source ranges)
+
+### Authentication & authorization
+
+- JWT-bound order ownership: every `GET /orders/:id` checks `order.userId === req.user.id`
+- App attestation before `/create`: Play Integrity (Android) + App Attest (iOS), verified server-side
+- Remove unauthenticated `GET /orders` listing, or restrict to admin role
+- Rate-limit `/create` (10/min/IP, 5/min/user) to prevent quota burn
+
+### Cryptographic hygiene
+
+- Constant-time HMAC compare via `crypto.timingSafeEqual` (current `===` leaks via timing)
+- Replay window: reject IPN where `|now - responseTime| > 5 min`
+- Nonce table in Postgres keyed on `(transId)`: insert-or-conflict before processing
+- Webhook signing on VietQR `/webhook` using Casso / Sepay `X-Casso-Signature` HMAC header
+- UUID order IDs (`crypto.randomUUID()`) - drop timestamp scheme (enumerable + collidable)
+
+### Data at rest
+
+- Postgres + AWS RDS disk encryption (AES-256, KMS-managed CMK)
+- Column-level encryption via `pgcrypto` for PII (`payer_phone_enc`, `raw_ipn_enc`)
+- Encryption key from AWS Secrets Manager / HashiCorp Vault, never in code, never in logs
+- Per-environment key isolation (dev / staging / prod)
+- Rotate MoMo `secretKey` + ZaloPay `key1`/`key2` quarterly; rotate on any incident
+
+Field-level AES-256-GCM helper:
+
+```ts
+import { createCipheriv, createDecipheriv, randomBytes } from 'crypto'
+
+const KEY = Buffer.from(process.env.FIELD_KEY!, 'hex')   // 32 bytes from KMS
+
+export const encrypt = (plain: string): string => {
+  const iv = randomBytes(12)
+  const cipher = createCipheriv('aes-256-gcm', KEY, iv)
+  const enc = Buffer.concat([cipher.update(plain, 'utf8'), cipher.final()])
+  const tag = cipher.getAuthTag()
+  return Buffer.concat([iv, tag, enc]).toString('base64')
+}
+
+export const decrypt = (b64: string): string => {
+  const buf = Buffer.from(b64, 'base64')
+  const iv = buf.subarray(0, 12)
+  const tag = buf.subarray(12, 28)
+  const enc = buf.subarray(28)
+  const dec = createDecipheriv('aes-256-gcm', KEY, iv)
+  dec.setAuthTag(tag)
+  return Buffer.concat([dec.update(enc), dec.final()]).toString('utf8')
+}
+```
+
+Tag with `keyId` for rotation: store `{keyId: 'v2', ciphertext: '...'}`; re-encrypt on read.
+
+### Mobile-side secure storage
+
+```ts
+import * as SecureStore from 'expo-secure-store'
+
+await SecureStore.setItemAsync('jwt', token, {
+  keychainAccessible: SecureStore.WHEN_UNLOCKED_THIS_DEVICE_ONLY,
+})
+```
+
+- iOS: Keychain backed by Secure Enclave when available
+- Android: Keystore w/ StrongBox on Pixel / Samsung devices
+
+### Schema with idempotent UPSERT
+
+```sql
+CREATE TABLE orders (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  external_id TEXT UNIQUE NOT NULL,
+  user_id UUID NOT NULL REFERENCES users(id),
+  amount BIGINT NOT NULL CHECK (amount > 0),
+  method TEXT NOT NULL CHECK (method IN ('momo','zalopay','vietqr')),
+  status TEXT NOT NULL CHECK (status IN ('PENDING','PAID','FAILED')),
+  failure_reason TEXT,
+  expires_at TIMESTAMPTZ NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  payer_phone_enc BYTEA,
+  raw_ipn_enc BYTEA
+);
+CREATE INDEX idx_orders_user ON orders(user_id);
+CREATE INDEX idx_orders_pending_expires ON orders(expires_at) WHERE status = 'PENDING';
+
+-- Atomic settle: 0 rows returned = replay or terminal, no-op
+UPDATE orders
+   SET status = 'PAID', updated_at = now()
+ WHERE external_id = $1 AND status = 'PENDING'
+RETURNING *;
+```
+
+### Logs
+
+- Pino with redaction: `redact: ['signature', 'mac', 'data', 'secretKey', '*.password']`
+- Encrypted log storage (CloudWatch + KMS)
+- 90-day retention then purge per VN Decree 13
+- Never log full IPN body, raw HMAC inputs, JWTs
+
+### Defense in depth
+
+| Layer | Control |
+|---|---|
+| Edge | Cloudflare / AWS WAF, DDoS protection, bot mitigation |
+| HTTP | `helmet()` middleware sets secure headers automatically |
+| App | Container runs non-root, read-only root filesystem |
+| Secret | Injected at runtime via Secrets Manager, not baked into image |
+| Build | SBOM + dependency audit (`npm audit`, Dependabot, Snyk) |
+
+### Detection & response
+
+- Structured logs to Datadog / Grafana Loki
+- Alerts: IPN signature failure rate, FAILED-order spike, expired-but-PAID drift, stuck PENDING count
+- Daily reconciliation job: cross-check MoMo + ZaloPay merchant dashboards vs local DB; surface drift
+- Incident runbook: revoke keys, force-rotate secrets, freeze new orders
+- Annual pen test; bug bounty if user-facing
+
+### Threat model summary
+
+| Threat | POC Defense | Production Defense |
+|---|---|---|
+| Network MITM | none (HTTP) | TLS 1.3 + cert pinning + HSTS |
+| Replay valid IPN | partial (idempotent settle) | + nonce table + timestamp window |
+| Forged IPN | HMAC verify | + IP allowlist + constant-time compare |
+| OrderId enumeration | none | UUID + auth-gated reads |
+| Compromised device | server-authoritative amount | + App Check / Play Integrity |
+| Compromised backend | none | KMS, audit log, key rotation, IAM least-privilege |
+| Double-spend | idempotent settle | + unique constraint on `(external_id)` |
+| Insider data access | none | RBAC + column-level encryption + audit |
+
+### VN compliance
+
+| Regulation | Implication |
+|---|---|
+| Decree 13/2023 (data privacy) | User consent, DSR endpoints, data residency in VN or DPA filing, 72h breach notification to MPS |
+| Decree 101/2012 + 80/2016 (payment intermediaries) | NPP license or partnership with licensed PSP (MoMo / ZaloPay are licensed → relay pattern OK) |
+| Circular 09/2020 (online payment security) | KYC, transaction log retention 5+ years, fraud monitoring |
+| PCI-DSS | SAQ-A scope only (wallets hold PAN, backend never sees card data) |
+
+### Hardening order if productionizing
+
+1. Move secrets to KMS / Vault, rotate sandbox → live
+2. Postgres + idempotency UPSERT keyed on `external_id`
+3. TLS everywhere + mobile cert pinning
+4. UUID order IDs + JWT auth on order-read endpoints
+5. Constant-time HMAC compare
+6. Casso / Sepay signature verify on `/vietqr/webhook`
+7. Rate-limit `/create`, IP allowlist on IPN routes
+8. Replay-window + nonce table
+9. Query-transaction polling fallback for stuck PENDING
+10. Refund + dispute flows
+11. App attestation (Play Integrity / App Attest)
+12. Observability: structured logs, IPN delivery dashboard, reconciliation alerts
+
 ## Production checklist (out of scope for POC)
 
 - [ ] Real merchant onboarding (MoMo Business, ZaloPay Merchant)
