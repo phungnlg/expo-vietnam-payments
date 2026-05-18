@@ -4,6 +4,7 @@ import { api } from '../api/client';
 export type ZaloPayCreateResp = {
   orderId: string;
   orderUrl?: string;
+  expiresAt?: number;
 };
 
 export const createZaloPayOrder = async (amount: number, description = 'POC'): Promise<ZaloPayCreateResp> => {

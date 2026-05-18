@@ -5,6 +5,7 @@ export type MomoCreateResp = {
   orderId: string;
   payUrl?: string;
   deeplink?: string;
+  expiresAt?: number;
 };
 
 export const createMomoOrder = async (amount: number, orderInfo = 'POC'): Promise<MomoCreateResp> => {

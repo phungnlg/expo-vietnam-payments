@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import axios from 'axios';
 import { hmacSha256 } from '../utils/sign';
-import { orders, type Order } from './orders';
+import { createOrder, settle } from './orders';
 
 // ZaloPay sandbox creds (from https://docs.zalopay.vn).
 const APP_ID = process.env.ZALOPAY_APP_ID ?? '2553';
@@ -46,41 +46,46 @@ zalopayRouter.post('/create', async (req, res) => {
     mac,
   };
 
-  const order: Order = { id: apptransid, amount, method: 'zalopay', status: 'PENDING', createdAt: Date.now() };
-  orders.set(apptransid, order);
+  const order = createOrder({ id: apptransid, amount, method: 'zalopay' });
 
   if (process.env.MOCK === '1') {
-    setTimeout(() => {
-      const o = orders.get(apptransid);
-      if (o) o.status = 'PAID';
-    }, 5000);
+    setTimeout(() => settle(apptransid, 'PAID', { raw: { mock: true } }), 5000);
     return res.json({
       orderId: apptransid,
       orderUrl: `https://sb-openapi.zalopay.vn/v2/orders/${apptransid}`,
+      expiresAt: order.expiresAt,
       raw: { mock: true, mac },
     });
   }
 
   try {
     const r = await axios.post(ENDPOINT, body, { timeout: 10000 });
-    res.json({ orderId: apptransid, orderUrl: r.data?.order_url, zptranstoken: r.data?.zp_trans_token, raw: r.data });
+    res.json({
+      orderId: apptransid,
+      orderUrl: r.data?.order_url,
+      zptranstoken: r.data?.zp_trans_token,
+      expiresAt: order.expiresAt,
+      raw: r.data,
+    });
   } catch (e: any) {
+    settle(apptransid, 'FAILED', { failureReason: 'GATEWAY_DECLINED', raw: e?.response?.data ?? e?.message });
     res.status(500).json({ error: 'zalopay_create_failed', detail: e?.response?.data ?? e?.message });
   }
 });
 
 zalopayRouter.post('/callback', (req, res) => {
-  const { data, mac } = req.body ?? {};
+  const { data, mac, type } = req.body ?? {};
   const expected = hmacSha256(KEY2, String(data ?? ''));
   if (expected !== mac) {
     return res.json({ return_code: -1, return_message: 'mac_invalid' });
   }
   try {
     const parsed = JSON.parse(String(data));
-    const order = orders.get(parsed.app_trans_id);
-    if (order) {
-      order.status = 'PAID';
-      order.raw = parsed;
+    const id = parsed.app_trans_id;
+    if (Number(type) === 1) {
+      settle(id, 'PAID', { raw: parsed });
+    } else {
+      settle(id, 'FAILED', { failureReason: 'GATEWAY_DECLINED', raw: parsed });
     }
     res.json({ return_code: 1, return_message: 'success' });
   } catch (e: any) {

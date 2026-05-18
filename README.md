@@ -22,6 +22,18 @@ Captured on Android emulator (Pixel, API 36.2) with `MOCK=1` backend.
 
 PENDING flips to PAID after backend mock IPN fires (5s) - simulates real MoMo/ZaloPay sandbox callback flow.
 
+### 60s merchant-confirm timeout
+
+| PENDING + live countdown | FAILED + MERCHANT_TIMEOUT |
+|---|---|
+| ![pending-countdown](screenshots/08_pending_countdown.png) | ![failed-timeout](screenshots/09_failed_timeout.png) |
+
+Each order carries `expiresAt = createdAt + 60_000`. If no IPN / webhook lands within 60s, `GET /orders/:id` lazily flips state to `FAILED` with `failureReason="MERCHANT_TIMEOUT"`. Client polls every 3s, surfaces a live countdown plus a Cancel button (sets `USER_CANCEL`), then renders a typed reason on terminal state.
+
+Failure taxonomy used by both server + client store:
+
+`MERCHANT_TIMEOUT | SIGNATURE_INVALID | GATEWAY_DECLINED | AMOUNT_MISMATCH | BANK_REJECT | USER_CANCEL`
+
 ## Architecture
 
 ```
@@ -35,7 +47,7 @@ PENDING flips to PAID after backend mock IPN fires (5s) - simulates real MoMo/Za
    MoMo / ZaloPay app        in-memory orders                 
 ```
 
-VietQR runs purely client-side (no backend hop): build EMVCo string, render with `react-native-qrcode-svg`, user scans with any NAPAS 247 bank app.
+VietQR creates a server-side order (`POST /vietqr/create`) so NAPAS 247 transfers can be reconciled against `addInfo` via the bank webhook stub (`POST /vietqr/webhook`); the QR payload itself (EMVCo TLV + CRC16-CCITT) is still built on-device and rendered with `react-native-qrcode-svg`.
 
 ## Project layout
 
@@ -56,9 +68,12 @@ src/
 server/
   index.ts              express bootstrap
   routes/
-    momo.ts             /create, /ipn (HMAC SHA256)
-    zalopay.ts          /create, /callback (MAC SHA256)
-    orders.ts           in-memory store + GET /orders/:id
+    momo.ts             /create, /ipn (HMAC SHA256, idempotent settle)
+    zalopay.ts          /create, /callback (MAC SHA256, idempotent settle)
+    vietqr.ts           /create, /webhook (bank reconciliation stub)
+    orders.ts           in-memory store, TTL, lazy expiry, settle helper
+  __tests__/
+    timeout.test.ts     node:test + supertest, 13 cases
   utils/sign.ts         HMAC + raw string helpers
 ```
 
@@ -138,6 +153,22 @@ mac = HMAC_SHA256(key1, raw).hex
 ```
 
 Callback verifies with `key2` over the `data` field.
+
+### Order lifecycle + idempotency
+
+- `createOrder` stamps `expiresAt = now + ORDER_TTL_MS` (default 60_000ms)
+- `settle(id, next, {reason, raw})` rejects writes when status is already terminal - replayed IPN / late webhook cannot double-flip a PAID order
+- `GET /orders/:id` runs `expireIfStale` before returning - no background sweeper, no leaked timers
+- `POST /orders/:id/cancel` → `FAILED` + `USER_CANCEL` (overrides nothing if already terminal)
+- VietQR `/webhook` validates amount before settling: mismatch → `AMOUNT_MISMATCH`
+
+## Tests
+
+```bash
+./node_modules/.bin/tsx --test server/__tests__/timeout.test.ts
+```
+
+13 cases cover: TTL stamping, lazy expiry on GET, PAID/USER_CANCEL surviving expiry, settle idempotency, VietQR webhook happy + mismatch + late path, invalid amount, unknown-order cancel, bulk sweep on GET /orders.
 
 ## Production checklist (out of scope for POC)
 

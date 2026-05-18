@@ -18,12 +18,12 @@ export default function PayScreen() {
         if (method === 'momo') {
           const r = await createMomoOrder(amount);
           if (cancelled) return;
-          setOrder(r.orderId);
+          setOrder(r.orderId, 'PENDING', r.expiresAt ?? null);
           await openMomo(r);
         } else if (method === 'zalopay') {
           const r = await createZaloPayOrder(amount);
           if (cancelled) return;
-          setOrder(r.orderId);
+          setOrder(r.orderId, 'PENDING', r.expiresAt ?? null);
           await openZaloPay(r);
         }
         if (!cancelled) router.replace('/result');

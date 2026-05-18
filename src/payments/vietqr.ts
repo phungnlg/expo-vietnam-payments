@@ -66,3 +66,19 @@ export const vietqrImageUrl = ({ bankBin, accountNumber, amount, addInfo }: Viet
   const bank = BANKS.find((b) => b.bin === bankBin)?.shortName.toLowerCase() ?? bankBin;
   return `https://img.vietqr.io/image/${bank}-${accountNumber}-compact.png?${params.toString()}`;
 };
+
+import { api } from '../api/client';
+
+export type VietQRCreateResp = {
+  orderId: string;
+  amount: number;
+  bankBin: string;
+  accountNumber: string;
+  addInfo: string;
+  expiresAt: number;
+};
+
+export const createVietQROrder = async (amount: number): Promise<VietQRCreateResp> => {
+  const r = await api.post<VietQRCreateResp>('/vietqr/create', { amount });
+  return r.data;
+};

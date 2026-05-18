@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import axios from 'axios';
 import { hmacSha256, buildRawString } from '../utils/sign';
-import { orders, type Order } from './orders';
+import { orders, createOrder, settle } from './orders';
 
 // MoMo sandbox creds (from https://developers.momo.vn).
 const PARTNER_CODE = process.env.MOMO_PARTNER_CODE ?? 'MOMOBKUN20180529';
@@ -66,26 +66,24 @@ momoRouter.post('/create', async (req, res) => {
     lang: 'vi',
   };
 
-  const order: Order = { id: orderId, amount, method: 'momo', status: 'PENDING', createdAt: Date.now() };
-  orders.set(orderId, order);
+  const order = createOrder({ id: orderId, amount, method: 'momo' });
 
   if (process.env.MOCK === '1') {
-    setTimeout(() => {
-      const o = orders.get(orderId);
-      if (o) o.status = 'PAID';
-    }, 5000);
+    setTimeout(() => settle(orderId, 'PAID', { raw: { mock: true } }), 5000);
     return res.json({
       orderId,
       payUrl: `https://test-payment.momo.vn/pay/store/${orderId}`,
       deeplink: `momo://app?action=payWithApp&orderId=${orderId}`,
+      expiresAt: order.expiresAt,
       raw: { mock: true, signature },
     });
   }
 
   try {
     const r = await axios.post(ENDPOINT, body, { timeout: 10000 });
-    res.json({ orderId, payUrl: r.data?.payUrl, deeplink: r.data?.deeplink, raw: r.data });
+    res.json({ orderId, payUrl: r.data?.payUrl, deeplink: r.data?.deeplink, expiresAt: order.expiresAt, raw: r.data });
   } catch (e: any) {
+    settle(orderId, 'FAILED', { failureReason: 'GATEWAY_DECLINED', raw: e?.response?.data ?? e?.message });
     res.status(500).json({ error: 'momo_create_failed', detail: e?.response?.data ?? e?.message });
   }
 });
@@ -142,11 +140,19 @@ momoRouter.post('/ipn', (req, res) => {
   );
   const expected = hmacSha256(SECRET_KEY, raw);
   const valid = expected === signature;
+  if (!valid) return res.status(400).json({ status: 'invalid_signature' });
 
   const order = orders.get(orderId);
-  if (order && valid) {
-    order.status = Number(resultCode) === 0 ? 'PAID' : 'FAILED';
-    order.raw = req.body;
+  if (!order) return res.status(404).json({ status: 'order_not_found' });
+
+  if (Number(resultCode) === 0) {
+    if (order.amount !== Number(amount)) {
+      settle(orderId, 'FAILED', { failureReason: 'AMOUNT_MISMATCH', raw: req.body });
+    } else {
+      settle(orderId, 'PAID', { raw: req.body });
+    }
+  } else {
+    settle(orderId, 'FAILED', { failureReason: 'GATEWAY_DECLINED', raw: req.body });
   }
-  res.json({ status: valid ? 'ok' : 'invalid_signature' });
+  res.json({ status: 'ok' });
 });
