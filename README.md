@@ -49,6 +49,173 @@ Failure taxonomy used by both server + client store:
 
 VietQR creates a server-side order (`POST /vietqr/create`) so NAPAS 247 transfers can be reconciled against `addInfo` via the bank webhook stub (`POST /vietqr/webhook`); the QR payload itself (EMVCo TLV + CRC16-CCITT) is still built on-device and rendered with `react-native-qrcode-svg`.
 
+## End-to-end flows
+
+### VietQR (NAPAS 247)
+
+```
+┌─────┐                ┌─────────┐               ┌──────────┐          ┌─────────────┐
+│ App │                │ Backend │               │ Bank App │          │ Casso/Sepay │
+└──┬──┘                └────┬────┘               └────┬─────┘          └──────┬──────┘
+   │ POST /vietqr/create    │                         │                       │
+   │  {amount}              │                         │                       │
+   │───────────────────────▶│                         │                       │
+   │                        │ createOrder()           │                       │
+   │                        │  expiresAt=+60s         │                       │
+   │ {orderId, addInfo,     │                         │                       │
+   │  bankBin, acct,        │                         │                       │
+   │  expiresAt}            │                         │                       │
+   │◀───────────────────────│                         │                       │
+   │                                                                          │
+   │ build EMVCo TLV + CRC16, render QR                                       │
+   │                                                                          │
+   │           ─── user scans QR ──▶                                          │
+   │                                  │ transfer via NAPAS 247                │
+   │                                  │ content = addInfo (= orderId)         │
+   │                                  ├───────────▶ receiving bank            │
+   │                                                       │                  │
+   │                                                       │ tx notify        │
+   │                                                       ├─────────────────▶│
+   │                                                                          │
+   │                        │      POST /vietqr/webhook                       │
+   │                        │      {addInfo, amount, sig}                     │
+   │                        │◀────────────────────────────────────────────────│
+   │                        │ verify sig, match addInfo→orderId               │
+   │                        │ amount-match guard:                             │
+   │                        │   == → settle(PAID)                             │
+   │                        │   != → settle(FAILED, AMOUNT_MISMATCH)          │
+   │                        │                                                 │
+   │ GET /orders/:id  (poll every 3s)                                         │
+   │───────────────────────▶│ expireIfStale() if past expiresAt               │
+   │ {status, failureReason}│                                                 │
+   │◀───────────────────────│                                                 │
+   │                                                                          │
+   │ render: PAID / FAILED + reason  /  countdown ticks down                  │
+```
+
+### MoMo
+
+```
+┌─────┐         ┌─────────┐                    ┌──────────────┐         ┌──────────┐
+│ App │         │ Backend │                    │ MoMo Gateway │         │ MoMo App │
+└──┬──┘         └────┬────┘                    └──────┬───────┘         └────┬─────┘
+   │ POST /momo/create                                │                      │
+   │ {amount, orderInfo} │                            │                      │
+   │────────────────────▶│                            │                      │
+   │                     │ raw = "accessKey=..&amount=..&..&requestType=captureWallet"
+   │                     │ signature = HMAC_SHA256(secretKey, raw)
+   │                     │ createOrder(PENDING, expiresAt=+60s)
+   │                     │                            │                      │
+   │                     │ POST /v2/gateway/api/create                       │
+   │                     │ {partnerCode, signature, ipnUrl, redirectUrl, ...}│
+   │                     │───────────────────────────▶│                      │
+   │                     │     {payUrl, deeplink}     │                      │
+   │                     │◀───────────────────────────│                      │
+   │ {orderId, deeplink, payUrl, expiresAt}           │                      │
+   │◀────────────────────│                            │                      │
+   │                                                                         │
+   │ Linking.openURL(deeplink) ─────────────────────────────────────────────▶│
+   │                                                                         │ user confirms
+   │                                                  │◀─────────────────────│
+   │                     │                            │ tx success
+   │                     │ POST /momo/ipn             │
+   │                     │ {signature, resultCode, amount, transId, ...}     │
+   │                     │◀───────────────────────────│                      │
+   │                     │ expected = HMAC_SHA256(secretKey, raw')
+   │                     │   invalid sig → 400
+   │                     │   unknown order → 404
+   │                     │   resultCode=0 & amount==order.amount → settle(PAID)
+   │                     │   resultCode=0 & amount!=order.amount → settle(FAILED, AMOUNT_MISMATCH)
+   │                     │   resultCode!=0 → settle(FAILED, GATEWAY_DECLINED)
+   │                                                                         │
+   │ GET /orders/:id (every 3s, max 60s)                                     │
+   │────────────────────▶│ expireIfStale → MERCHANT_TIMEOUT if past expiresAt│
+   │ {status, reason}                                                        │
+   │◀────────────────────│                                                   │
+   │ render terminal state                                                   │
+```
+
+### ZaloPay
+
+```
+┌─────┐         ┌─────────┐                    ┌─────────────────┐      ┌─────────────┐
+│ App │         │ Backend │                    │ ZaloPay Gateway │      │ ZaloPay App │
+└──┬──┘         └────┬────┘                    └────────┬────────┘      └──────┬──────┘
+   │ POST /zalopay/create                               │                      │
+   │ {amount, description}                              │                      │
+   │────────────────────▶│                              │                      │
+   │                     │ raw = "{appid}|{apptransid}|{appuser}|{amount}|{apptime}|{embeddata}|{item}"
+   │                     │ mac = HMAC_SHA256(key1, raw)
+   │                     │ createOrder(PENDING, expiresAt=+60s)
+   │                     │                              │                      │
+   │                     │ POST /v2/create              │                      │
+   │                     │ {app_id, app_trans_id, mac, callback_url, embed_data, ...}
+   │                     │─────────────────────────────▶│                      │
+   │                     │   {order_url, zp_trans_token}│                      │
+   │                     │◀─────────────────────────────│                      │
+   │ {orderId, orderUrl, expiresAt}                     │                      │
+   │◀────────────────────│                              │                      │
+   │                                                                           │
+   │ Linking.openURL(orderUrl) ───────────────────────────────────────────────▶│
+   │                                                                           │ user pays
+   │                                                    │◀─────────────────────│
+   │                     │                              │ tx success
+   │                     │ POST /zalopay/callback       │
+   │                     │ {data: "{...}", mac, type}   │
+   │                     │◀─────────────────────────────│
+   │                     │ expected = HMAC_SHA256(key2, data)
+   │                     │   expected!=mac → return_code=-1, mac_invalid
+   │                     │   type==1 → settle(PAID)
+   │                     │   else → settle(FAILED, GATEWAY_DECLINED)
+   │                                                                           │
+   │ GET /orders/:id (every 3s)                                                │
+   │────────────────────▶│ expireIfStale()                                     │
+   │ {status, reason}                                                          │
+   │◀────────────────────│                                                     │
+```
+
+### Shared state machine
+
+```
+                    createOrder()
+                         │
+                         ▼
+                    ┌─────────┐
+        ┌───────────│ PENDING │───────────┐
+        │           └────┬────┘           │
+        │                │                │
+        │ IPN/webhook    │ now>expiresAt  │ POST /cancel
+        │ valid sig      │ (lazy on GET)  │
+        │ amount match   │                │
+        ▼                ▼                ▼
+   ┌────────┐    ┌──────────────────┐   ┌─────────────┐
+   │  PAID  │    │ FAILED           │   │ FAILED      │
+   │        │    │ MERCHANT_TIMEOUT │   │ USER_CANCEL │
+   └────────┘    └──────────────────┘   └─────────────┘
+                          ▲
+   ┌──────────────────────┤
+   │                      │
+   IPN: resultCode!=0     amount mismatch
+   FAILED                 FAILED
+   GATEWAY_DECLINED       AMOUNT_MISMATCH
+
+   bad sig
+   FAILED
+   SIGNATURE_INVALID
+```
+
+`settle()` refuses any write when status is not PENDING - terminal states are sticky - replayed IPN is safe.
+
+### Timing
+
+| t | Event |
+|---|---|
+| 0s | `createOrder` → PENDING, `expiresAt = 60s` |
+| 0-60s | App polls every 3s, server returns PENDING |
+| <60s, IPN arrives | settle → PAID (or FAILED w/ reason) |
+| 60s+, no IPN | Next GET → `expireIfStale` → FAILED + MERCHANT_TIMEOUT |
+| Any time during PENDING | User taps Cancel → `/orders/:id/cancel` → FAILED + USER_CANCEL |
+
 ## Project layout
 
 ```
